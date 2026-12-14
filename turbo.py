@@ -579,18 +579,19 @@ async def telegram(cfg, have, kinds=None, fresh_days=0):
                 if fresh_days and (time.time() - msg.date.timestamp()) > (MORNING_DAYS if src['kind'] == 'morning' else max(fresh_days, carry_days())) * 86400:  # v58
                     break  # v51: the new recordings only (newest first); v57: as far back as a carried-over one
                 text = msg.message or ''
-                if fresh_days and (msg.video or post_link(msg)) and need.search(text) and not skip.search(text) and not re.match(r'^\s*Начинаем', text):
+                dur = next((a.duration for a in (msg.document.attributes or []) if hasattr(a, 'duration')), 0) if msg.video else 0
+                short = bool(dur and dur < src['min'] * 60)  # v60: a short clip (a report, a trailer) is not a lesson: never made, never missed
+                if fresh_days and not short and (msg.video or post_link(msg)) and need.search(text) and not skip.search(text) and not re.match(r'^\s*Начинаем', text):
                     SEEN.append((src['kind'], details(text, msg.date)[1], msg.date.timestamp()))  # v56: the QA checks it reached the library
                 if fresh_days and (msg.video or post_link(msg)) and need.search(text) and not re.match(r'^\s*Начинаем', text):  # v52: names and forum posts of what the library already has
                     t_, d_, s_ = details(text, msg.date)
                     if '%s|%s' % (src['kind'], d_) in have:
                         meta.append({'kind': src['kind'], 'date': d_, 'title': t_, 'speaker': s_, 'forum': bool(re.search('форум', text, re.I))})
-                if not (msg.video or post_link(msg)) or not need.search(text) or skip.search(text):
-                    continue
-                dur = next((a.duration for a in (msg.document.attributes or []) if hasattr(a, 'duration')), 0) if msg.video else 0
-                if dur and dur < src['min'] * 60:
+                if short or not (msg.video or post_link(msg)) or not need.search(text) or skip.search(text):
                     continue
                 todo.append(msg)
+            if fresh_days:
+                SCANNED.add(src['kind'])
             if meta:
                 r = bot('turbo_meta', items=meta)
                 if r.get('fixed') or r.get('removed'):
@@ -807,6 +808,7 @@ COST0 = {'morning': 4, 'gornitsa': 6, 'kafedra': 8, 'youtube': 7}  # Gemini call
 OLD_BOT = []  # faithBOT without the v56 worker run: re-made church messages would wait in a stopped queue
 ITEM = {}
 LAST_SCAN = [0.0]
+SCANNED = set()  # v60: the kinds whose channel was read in full this run (a carried one no longer there is let go)
 
 
 def pub_ts(v):
@@ -1083,7 +1085,8 @@ def tick(where):
         QA.append('⚠️ the worker stopped with an error: %s' % t['error'][:120])
     stuck = [j for j in after if j.get('stage') == 'failed' or (j.get('tries') or 0) >= 3]
     if stuck:
-        QA.append('⚠️ %d job(s) not going through: %s' % (len(stuck), '; '.join('%s %s %s (%s)' % (j.get('kind'), j.get('date'), j.get('stage'), (j.get('err') or '')[:50]) for j in stuck[:4])))
+        for j in stuck[:4]:  # v60: one stable line per job (no counts or tries), so the admin is told once a day at most
+            QA.append('⚠️ not going through: %s %s «%s» (%s)' % (j.get('kind'), j.get('date'), (j.get('t') or '')[:40], j.get('stage')))
     trig = set(t.get('triggers') or [])
     if 'morningPrayer' not in trig:
         QA.append('⚠️ the hourly trigger is missing: run setup once')
@@ -1099,7 +1102,8 @@ def qa_report(cfg):
         carry_update(have)  # v57: what is missing is carried over (first in the next run), what arrived is logged
         old = [m for m in (now.get('ministries') or []) if m.get('pub') and time.time() - m['pub'] / 1000 > 3 * 86400]
         if old:
-            QA.append('⚠️ %d ministry video(s) waiting more than 3 days (first: %s %s)' % (len(old), old[0].get('channel', ''), old[0].get('date', '')))
+            log('ministries waiting more than 3 days: %d' % len(old))
+            QA.append('⚠️ ministry videos waiting more than 3 days (oldest: %s %s)' % (old[0].get('channel', ''), old[0].get('date', '')))
     except Exception as e:
         QA.append('⚠️ QA could not run: %s' % str(e)[:100])
     QA[:] = list(dict.fromkeys(QA))  # v57: each finding once (the worker is looked at three times a run)
@@ -1160,10 +1164,18 @@ def carry_update(have):
     for kind, date, posted in sorted(SEEN, key=lambda x: x[2] or 0):
         if (kind, date) in told or not posted or (time.time() - posted) / 3600 < 6:
             continue
+        if (time.time() - posted) > (MORNING_DAYS if kind == 'morning' else FRESH_DAYS) * 86400:
+            continue  # v59: older than the daily window (the timetable learner reads 9 weeks of history): not the QA's business
         told.add((kind, date))
         if not any(h.startswith('%s|%s' % (kind, date)) for h in have):
             missing.append((kind, date, posted))
     now_keys = set('%s|%s' % (k, d) for k, d, _ in missing)
+    seen_keys = set('%s|%s' % (k, d) for k, d, _ in SEEN)
+    scanned = SCANNED  # only the kinds whose channel was read to the end this run
+    for key in list(CARRY):  # v60: carried but no longer seen as a lesson (a short clip, a deleted post): let go, quietly
+        if key.split('|')[0] in scanned and key.split('|')[0] != 'kafedra' and not any(key.startswith(sk) for sk in seen_keys) and not any(h.startswith(key) for h in have):
+            log('🧹 let go (not a lesson after all):', key)
+            del CARRY[key]
     day = datetime.now(DUBAI).strftime('%Y-%m-%d')
     rec = []
     for key in list(CARRY):
@@ -1188,7 +1200,9 @@ def carry_update(have):
         sched_put(lambda sc: sc['ledger'].setdefault(day, {}).setdefault('recovered', []).extend(rec))
     for kind, date, posted in missing:
         c = CARRY['%s|%s' % (kind, date)]
-        QA.append('⚠️ %s %s not in the library yet (posted %d h ago) · carried over: first in the next run · %s · %d run(s)' % (names.get(kind, kind), date, (time.time() - posted) / 3600, c['why'], c['runs']))
+        log('↪️ %s %s missing (posted %d h ago) · %s · %d run(s)' % (names.get(kind, kind), date, (time.time() - posted) / 3600, c['why'], c['runs']))
+        if c['runs'] >= 2:  # v60: one missed run is normal (it is made first in the next); the line never changes, so faithBOT tells the admin once a day at most
+            QA.append('⚠️ %s %s not in the library yet · carried over: first in the next run · %s' % (names.get(kind, kind), date, c['why']))
     return missing
 
 
