@@ -103,7 +103,7 @@ def gemini(models, parts, max_tokens=32768, as_json=False):
                     return text, model
                 last = 'empty answer (%s)' % cand.get('finishReason', '?')
                 break
-            last = '%s %s' % (r.status_code, r.text[:200])
+            last = '%s %s' % (r.status_code, re.sub(r'\s+', ' ', r.text)[:200])  # on one line: the log shows Google's reason too
             if r.status_code == 429:
                 if re.search(r'PerDay|per day|daily', r.text, re.I):
                     if re.search(r'video|youtube', r.text, re.I):
@@ -708,9 +708,67 @@ def yt_meta(vid):
         r = subprocess.run([sys.executable, '-m', 'yt_dlp', '-J', '--skip-download', '--no-warnings', '--no-playlist', 'https://www.youtube.com/watch?v=' + vid],
                            capture_output=True, text=True, timeout=120)
         j = json.loads(r.stdout or '{}')
-        return {'dur': int(j.get('duration') or 0), 'live': j.get('live_status') or ''}
+        if j.get('duration') or j.get('live_status'):
+            return {'dur': int(j.get('duration') or 0), 'live': j.get('live_status') or ''}
     except Exception:
-        return {}
+        pass
+    return {'live': yt_page_live(vid)}
+
+
+def yt_page_live(vid):
+    """YouTube often refuses yt-dlp on GitHub: then the video's own page still says whether it is live now or not out yet; '' when unknown."""
+    try:
+        t = requests.get('https://www.youtube.com/watch', params={'v': vid, 'hl': 'en'}, headers={'Accept-Language': 'en'}, timeout=30).text
+    except Exception:
+        return ''
+    m = re.search(r'"dateText":\{"simpleText":"([^"]*)"', t)
+    d = m[1] if m else ''
+    if re.match(r'Started streaming', d) or re.search(r'"videoViewCountRenderer":\{(?:(?!"videoActions").){0,600}?"isLive":true', t):
+        return 'is_live'
+    return 'is_upcoming' if re.match(r'(Scheduled for|Premieres )', d) else ''
+
+
+# A video that cannot be read now (a service still live or not started, or just ended) is only waited for, longer each time;
+# after the last wait it leaves the queue quietly. No message: there is nothing for you to do. A refused key is different: that is told.
+YT_WAITS = [1, 2, 4, 8, 12, 24]  # hours; about two days in all
+SERVICE_TIME = re.compile(r'\(?\b\d{1,2}(?::\d{2})?\s*[ap]\.?m\b\.?\)?|\b(?:1st|2nd|3rd|first|second|third)\s+service\b|\(?\b[PMCE][SD]?T\b\)?', re.I)
+
+
+def yt_later(v, why, step=1):
+    """Tried again later; given up quietly after the last wait. step=0: known to be live or upcoming, not counted (a week at most)."""
+    m = memo()
+    w = m.setdefault('ytwait', {})
+    now = time.time()
+    e = w.setdefault(v['id'], {'n': 0, 't': now})
+    e['n'] += step
+    if e['n'] > len(YT_WAITS) or now - e['t'] > 7 * 86400:
+        log('  · given up quietly: %s' % why[:160])
+        w.pop(v['id'])
+        bot('turbo_ytfail', id=v['id'], why=why[:200], drop=1)
+    else:
+        h = YT_WAITS[e['n'] - 1] if step else 1
+        e['next'] = now + h * 3600 - 900  # the runs are hourly, give or take
+        log('  · not ready, again in about %d h: %s' % (h, why[:160]))
+    m['ytwait'] = {k: x for k, x in w.items() if now - x['t'] < 14 * 86400}
+    memo_save(m)
+
+
+def service_key(v):
+    """The same service held at two times («… - 11am (PST)», «… 9am(PST)»): one key for both; '' for every other title."""
+    t = v.get('title') or ''
+    k = re.sub(r'[\W_]+', ' ', SERVICE_TIME.sub(' ', t)).strip().lower()
+    return '%s|%s' % (v.get('src') or v.get('channel') or '', k) if len(k) > 8 and re.search(r'\d\s*[ap]\.?m\b|\bservice\b', t, re.I) and SERVICE_TIME.search(t) else ''
+
+
+def yt_made(v):
+    """Its notes are in: no more waiting, and the same service at another hour is not made again."""
+    m = memo()
+    m.setdefault('ytwait', {}).pop(v['id'], None)
+    now = time.time()
+    m['ytmade'] = {k: t for k, t in (m.get('ytmade') or {}).items() if now - t < 3 * 86400}
+    if service_key(v):
+        m['ytmade'][service_key(v)] = now
+    memo_save(m)
 
 
 def ministries(cfg, have):
@@ -726,13 +784,21 @@ def ministries(cfg, have):
             return True
         if 'yt:' + v['id'] in have:
             continue
+        m = memo()
+        if service_key(v) and time.time() - (m.get('ytmade') or {}).get(service_key(v), 0) < 2 * 86400:
+            log('  · %s: the same service at another hour, already made' % (v.get('title') or '')[:60])
+            bot('turbo_ytfail', id=v['id'], why='the same service', drop=1)
+            continue
+        if ((m.get('ytwait') or {}).get(v['id']) or {}).get('next', 0) > time.time():
+            continue  # not ready the last time: its next try is still to come
         if not church_again(cfg, have):  # v57: the church's new messages first, also in the middle of the ministries
             return False
         if not ministry_ok():  # v57: today's church messages still to come keep their share of the allowance
             return True
         meta = yt_meta(v['id'])  # v54: the real length first (the bot can't see it)
         if meta.get('live') in ('is_live', 'is_upcoming'):
-            continue  # still live or not started: the next run
+            yt_later(v, 'still live' if meta['live'] == 'is_live' else 'not started yet', 0)
+            continue
         if meta.get('live') in ('was_live', 'post_live') or (meta.get('dur') and meta['dur'] < 20 * 60):
             log('  · %s: %s, left out' % ((v.get('title') or '')[:50], 'a live stream' if 'live' in meta.get('live', '') else '%d min' % (meta['dur'] // 60)))
             bot('turbo_ytfail', id=v['id'], why='stream or short', drop=1)
@@ -751,7 +817,7 @@ def ministries(cfg, have):
                 log('  · YouTube refused the download and Gemini\'s YouTube allowance is used up: next run')
                 continue
             if len(tr) < 200:
-                bot('turbo_ytfail', id=v['id'], why='no speech found')
+                yt_later(v, 'no speech found', 3)  # it costs allowance: tried twice, not six times
                 continue
             if total and total < 20 * 60:  # v54: the length only known now
                 bot('turbo_ytfail', id=v['id'], why='short', drop=1)
@@ -760,12 +826,17 @@ def ministries(cfg, have):
             log('  ✅' if res.get('ok') else '  · %s' % str(res)[:100])
             item_end(bool(res.get('ok')), total)
             have.add('yt:' + v['id'])
+            if res.get('ok') or res.get('have'):
+                yt_made(v)
         except Daily as e:
             log('⏸ Gemini\'s free daily limit: the ministries go on in the next run', e)
             return False
         except Exception as e:
-            log('  ⚠️', str(e)[:160])
-            bot('turbo_ytfail', id=v['id'], why=str(e)[:200])
+            if re.search(r'API[ _]key|billing|SERVICE_DISABLED', str(e), re.I):  # the key, not the video: the only case that needs you
+                log('  ⚠️', str(e)[:200])
+                QA.append('⚠️ Google refuses the Gemini key: please check it (new videos wait until then)')
+                return True
+            yt_later(v, str(e))
     return True
 
 
@@ -1100,7 +1171,8 @@ def qa_report(cfg):
         now = bot('turbo_cfg') or {}
         have = set(now.get('have') or [])
         carry_update(have)  # v57: what is missing is carried over (first in the next run), what arrived is logged
-        old = [m for m in (now.get('ministries') or []) if m.get('pub') and time.time() - m['pub'] / 1000 > 3 * 86400]
+        wait = memo().get('ytwait') or {}  # these are waited for on purpose
+        old = [m for m in (now.get('ministries') or []) if m['id'] not in wait and m.get('pub') and time.time() - m['pub'] / 1000 > 3 * 86400]
         if old:
             log('ministries waiting more than 3 days: %d' % len(old))
             QA.append('⚠️ ministry videos waiting more than 3 days (oldest: %s %s)' % (old[0].get('channel', ''), old[0].get('date', '')))
