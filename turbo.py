@@ -766,6 +766,8 @@ def yt_page_live(vid):
 
 
 TABS = {}  # channel -> {tab: {id: seconds, 0 when not shown}}: read once a run
+AGES = {}  # video -> (when it came out, about; True when known to the hour), as its channel shows it
+CHAN = {}  # channel -> its YouTube number
 
 
 def yt_tab(src, vid):
@@ -782,9 +784,15 @@ def yt_tab(src, vid):
                 continue
             on = re.search(r'"url":"/[^"]*/(\w+)"(?:(?!"tabRenderer").){0,900}?"selected":true', t)  # a channel without streams shows its front page instead
             if on and on[1] == tab:
+                num = re.search(r'"externalId":"(UC[\w-]{22})"', t)
+                if num:
+                    CHAN[src] = num[1]
                 ids = TABS[src][tab] = dict.fromkeys(re.findall(r'"(?:videoId|contentId)":"([\w-]{11})"', t), 0)
                 for x in re.split(r'"(?:videoRenderer|lockupViewModel)":\{', t)[1:]:  # one card per video, its length on the picture
                     i, d = re.search(r'"(?:videoId|contentId)":"([\w-]{11})"', x), re.search(r'"((?:\d+:)?\d{1,2}:\d\d)"', x)
+                    ago = re.search(r'"(?:Streamed )?(\d+) (minute|hour|day|week)s? ago"', x)
+                    if i and ago:
+                        AGES[i[1]] = (time.time() - int(ago[1]) * {'minute': 60, 'hour': 3600, 'day': 86400, 'week': 604800}[ago[2]], ago[2] in ('minute', 'hour'))
                     if i and d:
                         ids[i[1]] = sum(int(a) * 60 ** k for k, a in enumerate(reversed(d[1].split(':'))))
     return next(((tab, ids[vid]) for tab, ids in TABS[src].items() if vid in ids), ('', 0))
@@ -883,6 +891,8 @@ def ministries(cfg, have):
             yt_drop(v, '%d min' % (meta['dur'] // 60))
             continue
         log('📝 %s %s «%s»' % (v.get('channel', ''), v.get('date', ''), (v.get('title') or '')[:60]))
+        if v.get('pub'):
+            yt_seen({v['id']: [v['src'], int(v['pub'] / 1000), 1]})
         item_start('youtube')
         total = 0
         try:
@@ -1119,6 +1129,68 @@ def ministry_ok():
     return False
 
 
+MINISTRIES = ('@AuthenticChurch', '@vladhungrygen', '@DavidDigaHernandez', '@pastoraaronburke', '@BraydenSteckler')
+
+
+def yt_seen(new):
+    """When each ministry video came out: {video: [channel, time, 1 when known to the hour]}, about three months of them."""
+    def put(sc):
+        yt = sc.setdefault('yt', {})
+        for i, x in new.items():
+            if x[2] or not yt.get(i):
+                yt[i] = x
+        sc['yt'] = {i: x for i, x in yt.items() if time.time() - x[1] < 90 * 86400}
+    sched_put(put)
+
+
+def learn_ministries():
+    """Once a week: what the ministries published (videos of ten minutes or so and longer; no Shorts, no live streams), from their own pages."""
+    if time.time() - (sched_get().get('ytlearned') or 0) < 7 * 86400:
+        return
+    new, exact = {}, 0
+    for src in MINISTRIES:
+        yt_tab(src, '')
+        at = {}
+        try:  # the feed has the minute; the page only «5 hours ago», «3 days ago»
+            t = requests.get('https://www.youtube.com/feeds/videos.xml', params={'channel_id': CHAN[src]}, timeout=30).text
+            for x in t.split('<entry>')[1:]:
+                at[re.search(r'<yt:videoId>([^<]+)', x)[1]] = datetime.fromisoformat(re.search(r'<published>([^<]+)', x)[1]).timestamp()
+        except Exception:
+            pass
+        exact += bool(at)
+        for i, sec in (TABS.get(src, {}).get('videos') or {}).items():
+            if (at.get(i) or i in AGES) and sec >= MIN_VIDEO:
+                new[i] = [src, int(at.get(i) or AGES[i][0]), int(bool(at.get(i) or AGES[i][1]))]
+    if new:
+        yt_seen(new)
+        wait = 7 if exact == len(MINISTRIES) else 1  # YouTube's feed did not answer: asked again tomorrow
+        sched_put(lambda sc: sc.update(ytlearned=time.time() - (7 - wait) * 86400))
+
+
+def yt_expected(hours, sc=None):
+    """How many ministry videos usually come out in the next hours: this same stretch of the week in the last four weeks
+    (for a video whose hour is not known, only how often they come)."""
+    now, n = time.time(), 0.0
+    for src, at, exact in ((sc or sched_get()).get('yt') or {}).values():
+        if not 0 <= now - at < 28 * 86400:
+            continue
+        if exact:
+            n += (at - now) % (7 * 86400) < hours * 3600
+        else:
+            n += hours / 168
+    return n / 4
+
+
+def reserve_ministries(cfg, sc=None):
+    """The Gemini calls kept for the ministries until the allowance renews: the videos expected (rounded up) and the ones waiting for their next try."""
+    sc = sc or sched_get()
+    now = datetime.now(DUBAI)
+    hrs = ((now.replace(hour=12, minute=0, second=0, microsecond=0) - now).total_seconds() / 3600) % 24 or 24
+    n, done = yt_expected(hrs, sc), memo().get('done', [])
+    wait = sum(1 for v in cfg.get('ministries') or [] if 'yt:' + v['id'] not in done)
+    return int(round((-(-n // 1) + wait) * cost('youtube', sc) * 1.3))
+
+
 def church_again(cfg, have, every_min=20):
     """v57: between ministry videos: anything new from the church goes first."""
     if time.time() - LAST_SCAN[0] < every_min * 60:
@@ -1194,6 +1266,9 @@ def sched_report():
             lines.append('%s: %s' % (NAMES[kind], ', '.join('%s ~%s' % (wdn[w], hm(x['usual'])) for w, x in days)))
         else:
             lines.append('%s: still learning (%d seen)' % (NAMES[kind], len(sc['ev'].get(kind) or {})))
+    days = sorted(at for src, at, x in (sc.get('yt') or {}).values() if time.time() - at < 28 * 86400)
+    if days:
+        lines.append('%s: about %.1f videos a day, %.1f expected in the next 24 hours' % (NAMES['youtube'], len(days) / 28, yt_expected(24, sc)))
     day = datetime.now(DUBAI).strftime('%Y-%m-%d')
     L = sc['ledger'].get(day) or {}
     spent = ['%s %d (%d calls, %.0f min)' % (NAMES.get(k, k), v['n'], v['calls'], v['min']) for k, v in L.items() if isinstance(v, dict)]
@@ -1481,11 +1556,11 @@ def rutube_kafedra(cfg, have, fresh_days=0):
 
 # ---------------------------------------------------------------------- v70: older Кафедра and Горница, quietly into the library
 # Newest first, everything missing before these dates, until the day faithBOT gives (cfg['back']); then nothing is left of it.
-# Only after everything new, only on the first Gemini key (the second stays whole for the church's new messages), and one is started only
-# if it can be finished: in this run's time and in the day's calls. What is ready of it is kept, so the next day goes on where it stopped.
+# Only after everything new, only on the first Gemini key (the second stays whole for what is new), and one is started only if it can be
+# finished: in this run's time and in the day's calls, less what the church's messages and the ministries' videos still to come will need. What is ready of it is kept, so the next day goes on where it stopped.
 BACK_FILE = os.path.join(PEND, 'back.json')
 BACK_FROM = {'kafedra': '25.05.2026', 'gornitsa': '28.06.2025'}  # the Кафедра of January to May 2026 that were missed come first
-BACK_RUN = 75  # minutes of a run in which old ones are started
+BACK_RUN = 40  # minutes of a run in which old ones are started: the next hourly run looks for everything new on time
 
 
 def dmy(d):
@@ -1540,7 +1615,7 @@ def back_path(v):
     return os.path.join(PEND, 'back-%s-%s.json' % (v['k'], v['id']))
 
 
-def back_wait(v, d, t0):
+def back_wait(v, d, t0, cfg):
     """Why this one is not started now ('' = it can be finished)."""
     mins = (v['len'] or 5400) / 60
     calls = 4 + (0 if d.get('transcript') else int(mins * 60 // CHUNK) + 1) - sum(1 for k in ('md', 'analysis', 'card', 'ru') if d.get(k))
@@ -1548,7 +1623,9 @@ def back_wait(v, d, t0):
         return 'run'
     if [x for x in due(0.7) if x[2] >= 0.5]:
         return 'church'
-    if BACK.get('cap') and QUOTA.get('used', 0) + BACK['calls'] + calls > BACK['cap']:
+    if yt_expected(0.7) >= 0.5:
+        return 'ministry'
+    if BACK.get('cap') and QUOTA.get('used', 0) + BACK['calls'] + calls + reserve_calls() + reserve_ministries(cfg) > BACK['cap']:
         return 'day'
     return ''
 
@@ -1609,15 +1686,15 @@ def backlog(cfg, have):
             if BACK['stop'] == 'day' and BACK.get('cap'):
                 BACK['cap'] += 10  # yesterday ended with room to spare: a little more today
             BACK.update(day=qday(), calls=0, n=0, stop='')
-        if BACK['stop'] or bad >= 2 or not church_again(cfg, have) or GKEY != KEYS[0]:
+        if BACK['stop'] == 'limit' or bad >= 2 or not church_again(cfg, have) or GKEY != KEYS[0]:
             break
         try:
             d = json.load(open(back_path(v), encoding='utf-8'))
         except Exception:
             d = {}
-        why = back_wait(v, d, t0)
+        why = back_wait(v, d, t0, cfg)
         if why:
-            BACK['stop'] = 'day' if why == 'day' else ''
+            BACK['stop'] = 'day' if why == 'day' else BACK['stop']  # less is still to come later in the day: every run looks again
             break
         log('📚 %s %s %s (%d min)' % (NAMES[v['k']], v['date'], v['title'][:60], v['len'] / 60))
         t1, whole = time.time(), not d
@@ -1648,8 +1725,9 @@ def backlog(cfg, have):
             BACK['on'] = False
             back_save()
     back_save()
-    log('📚 old recordings: %d today, %d in all, %d to go%s · Gemini %d of about %s on the first key' % (BACK['n'], len(BACK['done']), left,
-        ' · the rest after 12:00' if BACK['stop'] else '', QUOTA.get('used', 0) + BACK['calls'], BACK.get('cap') or '?'))
+    log('📚 old recordings: %d today, %d in all, %d to go%s · kept: %d for the church, %d for the ministries · Gemini %d of about %s on the first key' % (BACK['n'], len(BACK['done']), left,
+        ' · the rest after 12:00' if BACK['stop'] == 'limit' else {'church': ' · a church message is due', 'ministry': ' · a ministry video is due', 'day': ' · the rest of the day is kept'}.get(why, ''),
+        reserve_calls(), reserve_ministries(cfg), QUOTA.get('used', 0) + BACK['calls'], BACK.get('cap') or '?'))
 
 
 # ---------------------------------------------------------------------- v43: a picture and a link for every Кафедра
@@ -1945,6 +2023,10 @@ def main():
             log('⏸', e)
         ok = fresh(cfg, have)
         learn(cfg)  # v57: when each church message comes out, from what was just seen (and the channels' history once a week)
+        try:
+            learn_ministries()  # and the ministries' videos
+        except Exception as e:
+            log('📅 ministries: not learned (%s)' % str(e)[:100])
         tick('after the church')
         if OLD_BOT:
             log('⏸ faithBOT is the old version: nothing more is made until the newest Code.gs is installed (its queue does not move)')
