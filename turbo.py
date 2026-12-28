@@ -1480,11 +1480,11 @@ def rutube_kafedra(cfg, have, fresh_days=0):
 
 
 # ---------------------------------------------------------------------- v70: older Кафедра and Горница, quietly into the library
-# Newest first, back in time from the oldest ones the library had, until the day faithBOT gives (cfg['back']); then nothing is left of it.
+# Newest first, everything missing before these dates, until the day faithBOT gives (cfg['back']); then nothing is left of it.
 # Only after everything new, only on the first Gemini key (the second stays whole for the church's new messages), and one is started only
 # if it can be finished: in this run's time and in the day's calls. What is ready of it is kept, so the next day goes on where it stopped.
 BACK_FILE = os.path.join(PEND, 'back.json')
-BACK_FROM = {'kafedra': '04.01.2026', 'gornitsa': '28.06.2025'}
+BACK_FROM = {'kafedra': '25.05.2026', 'gornitsa': '28.06.2025'}  # the Кафедра of January to May 2026 that were missed come first
 BACK_RUN = 75  # minutes of a run in which old ones are started
 
 
