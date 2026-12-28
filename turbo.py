@@ -801,7 +801,11 @@ def ministries(cfg, have):
     for v in q:
         if left_min() < 25:
             return True
+        if 'yt:' + v['id'] in memo().get('done', []):
+            yt_drop(v, 'its notes are already made')
+            continue
         if 'yt:' + v['id'] in have:
+            log('  · %s: heard, its notes are still to be written' % (v.get('title') or '')[:60])
             continue
         tab, length = yt_tab(v.get('src'), v['id'])
         log('  · %s · %s' % ((v.get('title') or v['id'])[:60], {'videos': 'video, %d min' % (length // 60), 'streams': 'live stream', 'shorts': 'Short'}.get(tab) or 'not in the tabs (%s read)' % (', '.join(TABS.get(v.get('src'), {})) or 'none')))
