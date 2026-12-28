@@ -768,6 +768,7 @@ def yt_page_live(vid):
 TABS = {}  # channel -> {tab: {id: seconds, 0 when not shown}}: read once a run
 AGES = {}  # video -> (when it came out, about; True when known to the hour), as its channel shows it
 CHAN = {}  # channel -> its YouTube number
+NAMED = {}  # video -> its title
 
 
 def yt_tab(src, vid):
@@ -791,11 +792,25 @@ def yt_tab(src, vid):
                 for x in re.split(r'"(?:videoRenderer|lockupViewModel)":\{', t)[1:]:  # one card per video, its length on the picture
                     i, d = re.search(r'"(?:videoId|contentId)":"([\w-]{11})"', x), re.search(r'"((?:\d+:)?\d{1,2}:\d\d)"', x)
                     ago = re.search(r'"(?:Streamed )?(\d+) (minute|hour|day|week)s? ago"', x)
+                    name = re.search(r'"title":\{(?:"content"|"runs":\[\{"text"):("(?:[^"\\]|\\.)*")', x)
+                    if i and name:
+                        NAMED[i[1]] = json.loads(name[1])
                     if i and ago:
                         AGES[i[1]] = (time.time() - int(ago[1]) * {'minute': 60, 'hour': 3600, 'day': 86400, 'week': 604800}[ago[2]], ago[2] in ('minute', 'hour'))
                     if i and d:
                         ids[i[1]] = sum(int(a) * 60 ** k for k, a in enumerate(reversed(d[1].split(':'))))
     return next(((tab, ids[vid]) for tab, ids in TABS[src].items() if vid in ids), ('', 0))
+
+
+def yt_newest(srcs, days=4):
+    """The videos of the last days as the channels show them: what the bot gets when YouTube's feed is out."""
+    out = []
+    for src in srcs:
+        yt_tab(src, '')
+        for i, sec in (TABS.get(src, {}).get('videos') or {}).items():
+            if i in AGES and i in NAMED and time.time() - AGES[i][0] < days * 86400 and not 0 < sec < MIN_VIDEO:
+                out.append({'id': i, 'src': src, 'title': NAMED[i], 'pub': int(AGES[i][0] * 1000)})
+    return out
 
 
 # A video that cannot be read now (a premiere not out yet, or YouTube refusing) is only waited for, longer each time;
@@ -1983,6 +1998,10 @@ def main():
     quota_load()  # v55: today's allowance so far, and the share kept for the church's own new messages
     try:  # v52: the ministries' new videos into faithBOT's queue first (never waiting on faithBOT's own hourly check)
         q = bot('turbo_ytscan', timeout=330)
+        if q.get('down'):  # v71: YouTube's feed is out: the newest videos from the channels' own pages
+            vids = yt_newest(q['down'])
+            log('🕊️ YouTube\'s feed does not answer for %d ministries: %d recent videos read on their pages' % (len(q['down']), len(vids)))
+            q = bot('turbo_ytscan', timeout=330, vids=vids) if vids else q
         if q.get('added'):
             log('🕊️ %d new ministry videos queued' % q['added'])
     except Exception:
