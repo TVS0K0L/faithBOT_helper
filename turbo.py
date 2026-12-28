@@ -234,11 +234,17 @@ def transcribe_youtube(vid, length, prompt):
             first = (int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])) if m and m[3] else (int(m[1]) * 60 + int(m[2])) if m else 0
             # Gemini often gives the video's own times for a window: then they are already right
             out.append(body if pos and first >= pos - 90 else shift(body, max(0, pos - 5)))
+        if ended:
+            break  # the video was over before this window: not counted in its length
         n += 1
         pos = end
-        if ended or (total and pos >= total) or pos >= 4 * 3600:
+        if (total and pos >= total) or pos >= 4 * 3600:
             break
-    return '\n\n'.join(out), total or pos
+    text = '\n\n'.join(out)
+    if total:
+        return text, total
+    at = [int(h or 0) * 3600 + int(m) * 60 + int(x) for h, m, x in re.findall(r'\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\]', text)]
+    return text, max((n - 1) * CHUNK, min(max(at) + 120, pos)) if at else pos  # YouTube hid the length: the last time heard (a paragraph is up to 2 minutes), so a Short is not taken for half an hour
 
 
 HAVE = set()  # what this run already has (the same set the loops use)
@@ -728,25 +734,29 @@ def yt_page_live(vid):
     return 'is_upcoming' if re.match(r'(Scheduled for|Premieres )', d) else ''
 
 
-TABS = {}  # channel -> {'streams': ids, 'videos': ids}: read once a run
+TABS = {}  # channel -> {tab: {id: seconds, 0 when not shown}}: read once a run
 
 
 def yt_tab(src, vid):
-    """Only videos are made into notes, never live streams. The channel itself keeps them apart, in its «Videos» and «Live» tabs:
-    'videos' or 'streams'; '' for an older one, or when YouTube does not answer."""
+    """Only videos are made into notes, never live streams or Shorts. The channel itself keeps them apart, in its «Videos», «Live» and
+    «Shorts» tabs: ('videos', 'streams' or 'shorts', length in seconds); ('', 0) for an older one, or when YouTube does not answer."""
     if not re.fullmatch(r'@[\w.\-]+', src or ''):
-        return ''
+        return '', 0
     if src not in TABS:
         TABS[src] = {}
-        for tab in ('streams', 'videos'):
+        for tab in ('streams', 'shorts', 'videos'):
             try:
                 t = requests.get('https://www.youtube.com/%s/%s' % (src, tab), params={'hl': 'en'}, headers={'Accept-Language': 'en'}, timeout=30).text
             except Exception:
                 continue
             on = re.search(r'"url":"/[^"]*/(\w+)"(?:(?!"tabRenderer").){0,900}?"selected":true', t)  # a channel without streams shows its front page instead
             if on and on[1] == tab:
-                TABS[src][tab] = set(re.findall(r'"(?:videoId|contentId)":"([\w-]{11})"', t))
-    return next((tab for tab in ('streams', 'videos') if vid in TABS[src].get(tab, ())), '')
+                ids = TABS[src][tab] = dict.fromkeys(re.findall(r'"(?:videoId|contentId)":"([\w-]{11})"', t), 0)
+                for x in re.split(r'"(?:videoRenderer|lockupViewModel)":\{', t)[1:]:  # one card per video, its length on the picture
+                    i, d = re.search(r'"(?:videoId|contentId)":"([\w-]{11})"', x), re.search(r'"((?:\d+:)?\d{1,2}:\d\d)"', x)
+                    if i and d:
+                        ids[i[1]] = sum(int(a) * 60 ** k for k, a in enumerate(reversed(d[1].split(':'))))
+    return next(((tab, ids[vid]) for tab, ids in TABS[src].items() if vid in ids), ('', 0))
 
 
 # A video that cannot be read now (a premiere not out yet, or YouTube refusing) is only waited for, longer each time;
@@ -793,9 +803,12 @@ def ministries(cfg, have):
             return True
         if 'yt:' + v['id'] in have:
             continue
-        tab = yt_tab(v.get('src'), v['id'])
+        tab, length = yt_tab(v.get('src'), v['id'])
         if tab == 'streams' or (not tab and SERVICE_TITLE.search(v.get('title') or '')):
             yt_drop(v, 'a live stream')
+            continue
+        if tab == 'shorts' or 0 < length < 20 * 60:
+            yt_drop(v, 'a Short' if tab == 'shorts' else '%d min' % (length // 60))
             continue
         if ((memo().get('ytwait') or {}).get(v['id']) or {}).get('next', 0) > time.time():
             continue  # not ready the last time: its next try is still to come
@@ -822,15 +835,15 @@ def ministries(cfg, have):
                 tr, total = transcribe_audio(mp3, cfg['transcribe'])
                 os.remove(mp3)
             elif not YT_SPENT:
-                tr, total = transcribe_youtube(v['id'], v.get('dur') or 0, cfg['transcribe'])
+                tr, total = transcribe_youtube(v['id'], v.get('dur') or length, cfg['transcribe'])
             else:
                 log('  · YouTube refused the download and Gemini\'s YouTube allowance is used up: next run')
                 continue
-            if len(tr) < 200:
-                yt_later(v, 'no speech found', 3)  # it costs allowance: tried twice, not six times
-                continue
             if total and total < 20 * 60:  # v54: the length only known now
                 yt_drop(v, '%d min' % (total // 60))
+                continue
+            if len(tr) < 200:
+                yt_later(v, 'no speech found', 3)  # it costs allowance: tried twice, not six times
                 continue
             res = notes({'kind': 'youtube', 'title': v.get('title', ''), 'date': v.get('date', ''), 'speaker': v.get('speaker', ''), 'channel': v.get('channel', ''), 'yt': v['id']}, tr, total)
             log('  ✅' if res.get('ok') else '  · %s' % str(res)[:100])
