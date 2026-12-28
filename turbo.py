@@ -804,6 +804,7 @@ def ministries(cfg, have):
         if 'yt:' + v['id'] in have:
             continue
         tab, length = yt_tab(v.get('src'), v['id'])
+        log('  · %s · %s' % ((v.get('title') or v['id'])[:60], {'videos': 'video, %d min' % (length // 60), 'streams': 'live stream', 'shorts': 'Short'}.get(tab) or 'not in the tabs (%s read)' % (', '.join(TABS.get(v.get('src'), {})) or 'none')))
         if tab == 'streams' or (not tab and SERVICE_TITLE.search(v.get('title') or '')):
             yt_drop(v, 'a live stream')
             continue
@@ -811,6 +812,7 @@ def ministries(cfg, have):
             yt_drop(v, 'a Short' if tab == 'shorts' else '%d min' % (length // 60))
             continue
         if ((memo().get('ytwait') or {}).get(v['id']) or {}).get('next', 0) > time.time():
+            log('    waits for its next try')
             continue  # not ready the last time: its next try is still to come
         if not church_again(cfg, have):  # v57: the church's new messages first, also in the middle of the ministries
             return False
