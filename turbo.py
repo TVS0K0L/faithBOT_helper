@@ -332,7 +332,13 @@ def mark_done(meta):
         if k not in m['done']:
             m['done'].append(k)
         HAVE.add(k)
+    if meta.get('kind') == 'youtube' and meta.get('yt'):  # when it was sent, and how many times
+        y = m.setdefault('ytmade', {})
+        y[meta['yt']] = [time.time(), y.get(meta['yt'], [0, 0])[1] + 1]
+        m['ytmade'] = {k: x for k, x in y.items() if time.time() - x[0] < 30 * 86400}
     memo_save(m)
+
+
 PEND = 'pending'  # transcripts whose notes could not be written yet (kept between runs by the workflow's cache)
 
 
@@ -762,6 +768,7 @@ def yt_tab(src, vid):
 # A video that cannot be read now (a premiere not out yet, or YouTube refusing) is only waited for, longer each time;
 # after the last wait it leaves the queue quietly. No message: there is nothing for you to do. A refused key is different: that is told.
 YT_WAITS = [1, 2, 4, 8, 12, 24]  # hours; about two days in all
+MIN_VIDEO = 9 * 60  # the ministries: videos of ten minutes or so and longer
 SERVICE_TITLE = re.compile(r'\bservice\b.*\b\d{1,2}(:\d{2})?\s*[ap]\.?m\b|\b\d{1,2}(:\d{2})?\s*[ap]\.?m\b.*\bservice\b|\blive\s*stream', re.I)  # a stream by its title, when YouTube does not say
 
 
@@ -790,6 +797,25 @@ def yt_drop(v, why):
     bot('turbo_ytfail', id=v['id'], why=why, drop=1)
 
 
+def yt_again(v, have):
+    """Made and sent before, yet faithBOT still asks for it (its queue never lists what its library has).
+    True: make it again, once: the bot could not finish it."""
+    m, k = memo(), 'yt:' + v['id']
+    at, n = (m.get('ytmade') or {}).get(v['id'], [0, 1])
+    if time.time() - at < 30 * 3600:
+        log('  · %s: sent, faithBOT is finishing it' % (v.get('title') or '')[:60])
+        return False
+    if n > 1:
+        yt_drop(v, 'made twice already')
+        return False
+    log('  · %s: sent before, but it never reached the library: made once more' % (v.get('title') or '')[:60])
+    m['done'].remove(k)
+    m.setdefault('ytmade', {})[v['id']] = [time.time() - 30 * 3600, 1]
+    memo_save(m)
+    have.discard(k)
+    return True
+
+
 def ministries(cfg, have):
     """v52: after the church's own recordings, the YouTube ministries from faithBOT's queue, in your order
     (Authentic Church, Vlad Savchuk, David Diga Hernandez, Aaron Burke, Brayden Steckler), newest first.
@@ -801,8 +827,7 @@ def ministries(cfg, have):
     for v in q:
         if left_min() < 25:
             return True
-        if 'yt:' + v['id'] in memo().get('done', []):
-            yt_drop(v, 'its notes are already made')
+        if 'yt:' + v['id'] in memo().get('done', []) and not yt_again(v, have):
             continue
         if 'yt:' + v['id'] in have:
             log('  · %s: heard, its notes are still to be written' % (v.get('title') or '')[:60])
@@ -812,7 +837,7 @@ def ministries(cfg, have):
         if tab == 'streams' or (not tab and SERVICE_TITLE.search(v.get('title') or '')):
             yt_drop(v, 'a live stream')
             continue
-        if tab == 'shorts' or 0 < length < 20 * 60:
+        if tab == 'shorts' or 0 < length < MIN_VIDEO:
             yt_drop(v, 'a Short' if tab == 'shorts' else '%d min' % (length // 60))
             continue
         if ((memo().get('ytwait') or {}).get(v['id']) or {}).get('next', 0) > time.time():
@@ -829,7 +854,7 @@ def ministries(cfg, have):
         if meta.get('live') in ('is_live', 'is_upcoming'):
             yt_later(v, 'a premiere, not out yet', 0)
             continue
-        if meta.get('dur') and meta['dur'] < 20 * 60:
+        if meta.get('dur') and meta['dur'] < MIN_VIDEO:
             yt_drop(v, '%d min' % (meta['dur'] // 60))
             continue
         log('📝 %s %s «%s»' % (v.get('channel', ''), v.get('date', ''), (v.get('title') or '')[:60]))
@@ -845,7 +870,7 @@ def ministries(cfg, have):
             else:
                 log('  · YouTube refused the download and Gemini\'s YouTube allowance is used up: next run')
                 continue
-            if total and total < 20 * 60:  # v54: the length only known now
+            if total and total < MIN_VIDEO:  # v54: the length only known now
                 yt_drop(v, '%d min' % (total // 60))
                 continue
             if len(tr) < 200:
