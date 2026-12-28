@@ -19,6 +19,7 @@ import requests
 
 URL = os.environ.get('FAITHBOT_URL', '').strip()
 KEY = os.environ.get('FAITHBOT_KEY', '').strip()
+BACK = {}  # v70: the quiet backlog's state (pending/back.json); 'on' while an old recording is being made
 KEYS = [k for k in [os.environ.get(n, '').strip() for n in ('GEMINI_KEY', 'GEMINI_KEY2', 'GEMINI_KEY3', 'GEMINI_KEY4')] if k]
 GKEY = KEYS[0] if KEYS else ''
 STARTED = time.time()
@@ -124,7 +125,8 @@ def gemini(models, parts, max_tokens=32768, as_json=False):
     if all(m in SPENT for m in models):
         if next_key():  # v45: another Google account's free quota
             return gemini(models, parts, max_tokens, as_json)
-        quota_save(spent=True)  # v55: how much a day holds, learned from today
+        if not BACK.get('on'):
+            quota_save(spent=True)  # v55: how much a day holds, learned from today
         raise Daily('Gemini daily quota used up (%s)' % last)
     raise RuntimeError('Gemini: ' + last)
 
@@ -132,6 +134,8 @@ def gemini(models, parts, max_tokens=32768, as_json=False):
 def next_key():
     """The next Gemini key (another account's daily quota); False when there is none left."""
     global GKEY
+    if BACK.get('on'):  # v70: an old recording never touches the next key: that one is the church's new messages'
+        return False
     i = KEYS.index(GKEY) if GKEY in KEYS else -1
     if i + 1 >= len(KEYS):
         return False
@@ -295,6 +299,9 @@ def quota_save(spent=False):
 
 
 def note_call():
+    if BACK.get('on'):  # v70: counted on its own
+        BACK['calls'] = BACK.get('calls', 0) + 1
+        return
     if not QUOTA:
         return
     if QUOTA.get('day') != qday():  # the allowance renewed during this run
@@ -418,26 +425,42 @@ def notes(meta, transcript, total, keep=True):
 
 
 def notes_(meta, transcript, total):
-    meta = dict(meta, transcript=transcript, duration=int(total))
-    pr = bot('turbo_prompt', **meta)
-    if not pr.get('write'):
-        raise RuntimeError('no prompt from faithBOT: %s' % str(pr)[:120])
-    md, model = gemini(WRITE_MODELS, [{'text': pr['write']}], max_tokens=65536)
-    md = re.sub(r'^```(?:markdown|md)?\s*\n', '', md.strip())
-    md = re.sub(r'\n```\s*$', '', md).strip()
-    if len(md) < 300:
-        raise RuntimeError('the notes came back empty')
-    a = {}
-    try:
-        aj, _ = gemini(FAST_MODELS, [{'text': pr['analysis'].replace('{WRITEUP}', md[:40000])}], max_tokens=8192, as_json=True)
-        a = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', aj.strip()))
-    except Exception as e:
-        log('  · analysis skipped:', str(e)[:80])
-    ru = member_edition(pr, md)
-    res = bot('turbo_done', md=md, analysis=a, model=model, ru=ru, **meta)
+    meta, d = dict(meta, transcript=transcript, duration=int(total)), {}
+    write_up(d, meta)
+    res = bot('turbo_done', **d, **meta)
     if res.get('ok') or res.get('have'):
         mark_done(meta)  # v45: never made twice, even if faithBOT lists it under another date
     return res
+
+
+def write_up(d, meta, save=lambda: None):
+    """The notes, their analysis and the Russian edition into d, each kept as soon as it is ready (what d already has is not made again)."""
+    pr = bot('turbo_prompt', **meta)
+    if not pr.get('write'):
+        raise RuntimeError('no prompt from faithBOT: %s' % str(pr)[:120])
+    if not d.get('md'):
+        md, model = gemini(WRITE_MODELS, [{'text': pr['write']}], max_tokens=65536)
+        md = re.sub(r'^```(?:markdown|md)?\s*\n', '', md.strip())
+        md = re.sub(r'\n```\s*$', '', md).strip()
+        if len(md) < 300:
+            raise RuntimeError('the notes came back empty')
+        d.update(md=md, model=model)
+        save()
+    for k, name in (('analysis', 'analysis'), ('card', 'library card')):  # v70: the card is written here for the old ones (no AI for faithBOT to spend)
+        if d.get(k) or not pr.get(k) or (k == 'card' and not BACK.get('on')):
+            continue
+        try:
+            j, _ = gemini(FAST_MODELS, [{'text': pr[k].replace('{WRITEUP}', d['md'][:40000 if k == 'analysis' else 120000])}], max_tokens=8192, as_json=True)
+            d[k] = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', j.strip()))
+            save()
+        except Exception as e:
+            if BACK.get('on') and isinstance(e, Daily):
+                raise
+            log('  · %s skipped:' % name, str(e)[:80])
+    d.setdefault('analysis', {})
+    if not d.get('ru'):
+        d['ru'] = member_edition(pr, d['md'])
+        save()
 
 
 def member_edition(pr, md):
@@ -449,6 +472,8 @@ def member_edition(pr, md):
         ru = re.sub(r'\n```\s*$', '', re.sub(r'^```(?:markdown|md)?\s*\n', '', ru.strip())).strip()
         return ru if len(ru) > 300 else ''
     except Exception as e:
+        if BACK.get('on') and isinstance(e, Daily):
+            raise
         log('  · members\' edition skipped:', str(e)[:80])
         return ''
 
@@ -1454,6 +1479,179 @@ def rutube_kafedra(cfg, have, fresh_days=0):
             FAIL[0] = 'error: ' + str(e)[:60]
 
 
+# ---------------------------------------------------------------------- v70: older Кафедра and Горница, quietly into the library
+# Newest first, back in time from the oldest ones the library had, until the day faithBOT gives (cfg['back']); then nothing is left of it.
+# Only after everything new, only on the first Gemini key (the second stays whole for the church's new messages), and one is started only
+# if it can be finished: in this run's time and in the day's calls. What is ready of it is kept, so the next day goes on where it stopped.
+BACK_FILE = os.path.join(PEND, 'back.json')
+BACK_FROM = {'kafedra': '04.01.2026', 'gornitsa': '28.06.2025'}
+BACK_RUN = 75  # minutes of a run in which old ones are started
+
+
+def dmy(d):
+    return datetime.strptime(d, '%d.%m.%Y')
+
+
+def back_save():
+    os.makedirs(PEND, exist_ok=True)
+    json.dump({k: v for k, v in BACK.items() if k != 'on'}, open(BACK_FILE, 'w', encoding='utf-8'), ensure_ascii=False)
+
+
+async def old_gornitsa(cfg, mid=0):
+    """The old Горница posts; or, with a post's number, its sound."""
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    out = []
+    async with TelegramClient(StringSession(os.environ['TG_SESSION']), int(os.environ['TG_API_ID']), os.environ['TG_API_HASH']) as client:
+        await client.get_dialogs()
+        for src in [x for x in cfg['sources'] if x['kind'] == 'gornitsa']:
+            ch = str(src['ch'])
+            entity = await client.get_entity(int(ch) if re.match(r'^-?\d+$', ch) else ch)
+            if mid:
+                return await fetch_post(client, await client.get_messages(entity, ids=mid))
+            async for msg in client.iter_messages(entity, reply_to=src.get('topic') or None, offset_date=dmy(BACK_FROM['gornitsa'])):
+                v = old_post(src, msg)
+                if v:
+                    out.append(v)
+    return out
+
+
+def old_post(src, msg):
+    text = msg.message or ''
+    sec = next((a.duration for a in (msg.document.attributes or []) if hasattr(a, 'duration')), 0) if msg.video else 0
+    if not (msg.video or post_link(msg)) or (sec and sec < src['min'] * 60) or not re.search(src['need'], text, re.I) or re.search(r'форум|^\s*Начинаем|zoom\.us', text, re.I):
+        return None
+    title, date, sp = details(text, msg.date)
+    m = re.search(r'\sот\s+(\d{1,2}\s+[а-яё]+\s+\d{4})', text.lower())  # «обучение от 15 февраля 2025»: the day it was held
+    said = title_date(m[1]) if m else ''
+    if said and abs((dmy(said) - msg.date.replace(tzinfo=None)).days) <= 14:
+        date = said
+    return {'k': 'gornitsa', 'id': msg.id, 'title': title, 'date': date, 'speaker': sp, 'len': sec}
+
+
+def back_list(cfg, have):
+    """Every old one still missing, newest first (made once: the past does not change)."""
+    out = [{'k': 'kafedra', 'id': v['id'], 'title': v['title'], 'date': v['date'], 'speaker': v['speaker'], 'len': v['len']} for v in rutube_list()
+           if not (v['dated'] and kkey(v['date'], v['speaker']) in have)] + asyncio.run(old_gornitsa(cfg))
+    return sorted([v for v in out if dmy(v['date']) < dmy(BACK_FROM[v['k']])], key=lambda v: dmy(v['date']), reverse=True)
+
+
+def back_path(v):
+    return os.path.join(PEND, 'back-%s-%s.json' % (v['k'], v['id']))
+
+
+def back_wait(v, d, t0):
+    """Why this one is not started now ('' = it can be finished)."""
+    mins = (v['len'] or 5400) / 60
+    calls = 4 + (0 if d.get('transcript') else int(mins * 60 // CHUNK) + 1) - sum(1 for k in ('md', 'analysis', 'card', 'ru') if d.get(k))
+    if time.time() - t0 > BACK_RUN * 60 or left_min() < 30 + mins * BACK.get('rate', 0.4) * 2:
+        return 'run'
+    if [x for x in due(0.7) if x[2] >= 0.5]:
+        return 'church'
+    if BACK.get('cap') and QUOTA.get('used', 0) + BACK['calls'] + calls > BACK['cap']:
+        return 'day'
+    return ''
+
+
+def back_make(cfg, v, d):
+    """One old recording: its sound, transcript, notes and card, then saved by faithBOT in short steps. True = it is in the library."""
+    def save():
+        json.dump(d, open(back_path(v), 'w', encoding='utf-8'), ensure_ascii=False)
+    if not d.get('transcript'):
+        path = rutube_audio(v['id']) if v['k'] == 'kafedra' else asyncio.run(old_gornitsa(cfg, v['id']))
+        if not path:
+            raise RuntimeError('no sound')
+        try:
+            tr, total = transcribe_audio(path, cfg['transcribe'])
+        finally:
+            os.remove(path)
+        if len(tr) < 200:
+            raise RuntimeError('no speech')
+        d.update(transcript=tr, duration=int(total))
+        save()
+    meta = {'kind': v['k'], 'title': v['title'], 'date': v['date'], 'speaker': v['speaker'], 'transcript': d['transcript'], 'duration': d['duration']}
+    if v['k'] == 'kafedra':
+        meta['rt'] = v['id']
+    write_up(d, meta, save)
+    res = {}
+    for _ in range(8):
+        res = bot('turbo_done', **dict(d, **meta))
+        if not res.get('more'):
+            break
+    if not (res.get('ok') or res.get('have')) and not res.get('busy') and res:
+        raise RuntimeError('faithBOT: %s' % str(res)[:100])
+    return bool(res.get('ok') or res.get('have'))
+
+
+def backlog(cfg, have):
+    until = cfg.get('back')
+    if not until or datetime.now(DUBAI).date() > dmy(until).date():
+        old = glob.glob(os.path.join(PEND, 'back*.json'))
+        for f in old:
+            os.remove(f)
+        if old:
+            log('📚 old recordings: finished, switched off')
+        return
+    if len(KEYS) < 2 or GKEY != KEYS[0]:
+        return  # the first key is used up today: the rest is the church's
+    BACK.clear()
+    try:
+        BACK.update(json.load(open(BACK_FILE, encoding='utf-8')))
+    except Exception:
+        BACK.update(done=[], fail={}, day='', calls=0, n=0, stop='')
+    if not BACK.get('list'):
+        BACK['list'] = back_list(cfg, have)
+    t0, bad, why = time.time(), 0, ''
+    todo = [v for v in BACK['list'] if v['id'] not in BACK['done'] and BACK['fail'].get(str(v['id']), 0) < 3 and ('rt:%s' % v['id'] if v['k'] == 'kafedra' else 'gornitsa|' + v['date']) not in have]
+    left = len(todo)
+    for v in todo:
+        if BACK['day'] != qday():
+            if BACK['stop'] == 'day' and BACK.get('cap'):
+                BACK['cap'] += 10  # yesterday ended with room to spare: a little more today
+            BACK.update(day=qday(), calls=0, n=0, stop='')
+        if BACK['stop'] or bad >= 2 or not church_again(cfg, have) or GKEY != KEYS[0]:
+            break
+        try:
+            d = json.load(open(back_path(v), encoding='utf-8'))
+        except Exception:
+            d = {}
+        why = back_wait(v, d, t0)
+        if why:
+            BACK['stop'] = 'day' if why == 'day' else ''
+            break
+        log('📚 %s %s %s (%d min)' % (NAMES[v['k']], v['date'], v['title'][:60], v['len'] / 60))
+        t1, whole = time.time(), not d
+        BACK['on'] = True
+        try:
+            if not back_make(cfg, v, d):
+                bad = 2  # faithBOT is not answering: all is kept, the next run saves it
+                continue
+            bad = 0
+            left -= 1
+            BACK['n'] += 1
+            BACK['done'].append(v['id'])
+            os.remove(back_path(v))
+            log('  ✅')
+            if whole and v['len']:
+                BACK['rate'] = round(BACK.get('rate', 0.4) * 0.6 + (time.time() - t1) / v['len'] * 0.4, 3)
+        except Daily as e:
+            if SLOW:  # Google was only busy: the next run tries again
+                bad = 2
+            else:
+                used = QUOTA.get('used', 0) + BACK['calls']
+                BACK.update(stop='limit', cap=int((BACK['cap'] + used) / 2) if BACK.get('cap') else used)
+        except Exception as e:
+            bad += 1
+            BACK['fail'][str(v['id'])] = BACK['fail'].get(str(v['id']), 0) + 1
+            log('  · not now:', str(e)[:140])
+        finally:
+            BACK['on'] = False
+            back_save()
+    back_save()
+    log('📚 old recordings: %d today, %d in all, %d to go%s · Gemini %d of about %s on the first key' % (BACK['n'], len(BACK['done']), left,
+        ' · the rest after 12:00' if BACK['stop'] else '', QUOTA.get('used', 0) + BACK['calls'], BACK.get('cap') or '?'))
+
+
 # ---------------------------------------------------------------------- v43: a picture and a link for every Кафедра
 def rt_links(cfg):
     """Кафедра notes with no video: found on Rutube by date and preacher (a picture and a link in the app)."""
@@ -1757,6 +1955,11 @@ def main():
             except Daily as e:
                 log('⏸', e)
             editions(cfg)
+        if ok:
+            try:
+                backlog(cfg, have)  # v70: older Кафедра and Горница, quietly, with what the day has left
+            except Exception as e:
+                log('📚 old recordings: stopped for this run (%s)' % str(e)[:120])
         film_pics(cfg)  # no AI
         if ok:
             linger(cfg, have)  # v57: one due in the next half hour: waited for and made at once

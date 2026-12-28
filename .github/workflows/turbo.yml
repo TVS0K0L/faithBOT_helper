@@ -1,6 +1,5 @@
-# faithBOT · the backlog on GitHub: full notes of every old Кафедра, Горница and morning word (until 21 Nov 2026);
-# v41: then, quietly, the missing transcripts and the night study for the Pastor (Dubai 22:00–07:00).
-# v51: every hour, the new Кафедра, Горница and morning words first (sent to everyone), then the archive.
+# faithBOT's helper, every hour: the church's new Кафедра, Горница and morning words first (sent to everyone), then the ministries,
+# then (v70, until 14 January 2027) older Кафедра and Горница quietly into the library, with what the day has left.
 name: faithBOT backlog
 on:
   schedule:
